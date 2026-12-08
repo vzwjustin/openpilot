@@ -1,0 +1,109 @@
+diff --git a/opendbc/car/tesla/tests/test_tesla.py b/opendbc/car/tesla/tests/test_tesla.py
+index 9947f99..f474331 100644
+--- a/opendbc/car/tesla/tests/test_tesla.py
++++ b/opendbc/car/tesla/tests/test_tesla.py
+@@ -6,7 +6,8 @@ from opendbc.car.structs import CarParams
+ from opendbc.car.tesla.interface import CarInterface
+ from opendbc.car.tesla.fingerprints import FW_VERSIONS
+ from opendbc.car.tesla.radar_interface import RADAR_START_ADDR
+-from opendbc.car.tesla.values import CAR
++from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car
++from opendbc.car.tesla.values import CAR, FW_QUERY_CONFIG, match_fw_to_car_fuzzy
+ 
+ Ecu = CarParams.Ecu
+ 
+@@ -58,6 +59,36 @@ class TestTeslaFingerprint(unittest.TestCase):
+         assert m is not None, f"Unparsable FW: {fw}"
+         assert PLATFORM_TO_CAR[m['platform']] == car_model, f"Platform letter {m['platform']!r} != {car_model.value}: {fw}"
+ 
++  def test_custom_fuzzy_fingerprinting(self):
++    # An EPS FW that isn't in the database yet still identifies the car by its platform letter
++    for car_model, ecus in FW_VERSIONS.items():
++      for fw in ecus[(Ecu.eps, 0x730, None)]:
++        m = FW_RE.match(fw)
++        assert m is not None
++        new_fw = fw[:m.start('software_major')] + b'99.9'
++        assert new_fw not in ecus[(Ecu.eps, 0x730, None)]
++        assert re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, new_fw)
++
++        car_fw = [CarParams.CarFw(ecu=Ecu.eps, fwVersion=new_fw, brand='tesla', address=0x730, subAddress=0)]
++        exact, matches = match_fw_to_car(car_fw, "", log=False)
++        assert not exact and matches == {car_model}, f"{new_fw}: {matches}"
++
++  def test_custom_fuzzy_fingerprinting_rejects(self):
++    known = FW_VERSIONS[CAR.TESLA_MODEL_3][(Ecu.eps, 0x730, None)][0]
++    live_fws = [
++      {},                                                    # no EPS response
++      {(0x730, None): {b''}},                                # empty response
++      {(0x730, None): {b'TeM3_E014p10_0.0.0 (16),S014.17.00'}},  # unknown platform letter
++      {(0x730, None): {b'E014.17.00'}},                      # missing prefix
++      {(0x730, None): {known + b'\x00garbage'}},             # trailing junk
++      {(0x731, None): {known}},                              # wrong address
++      {(0x730, None): {known, known.replace(b',E', b',Y')}},  # platform letters disagree
++    ]
++    for live_fw in live_fws:
++      assert match_fw_to_car_fuzzy(live_fw, "", FW_VERSIONS) == set(), live_fw
++
++    assert match_fw_to_car_fuzzy(build_fw_dict([]), "", FW_VERSIONS) == set()
++
+   def test_radar_detection(self):
+     # Test radar availability detection for cars with radar DBC defined
+     for radar in (True, False):
+diff --git a/opendbc/car/tesla/values.py b/opendbc/car/tesla/values.py
+index 6da33ec..7825589 100644
+--- a/opendbc/car/tesla/values.py
++++ b/opendbc/car/tesla/values.py
+@@ -1,3 +1,4 @@
++import re
+ from dataclasses import dataclass, field
+ from enum import Enum, IntFlag
+ from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms
+@@ -65,15 +66,46 @@ class CAR(Platforms):
+   )
+ 
+ 
++# EPS FW: <unknown prefix>,<platform letter><variant code>.<software version>
++FW_PATTERN = re.compile(br".+,(?P<platform>[EYX])\d?[A-Z]*\d{3}\.\d+(?:\.\d+)?")
++
++PLATFORM_CODES = {
++  b"E": CAR.TESLA_MODEL_3,
++  b"Y": CAR.TESLA_MODEL_Y,
++  b"X": CAR.TESLA_MODEL_X,
++}
++
++
++def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
++  # The EPS is the only ECU we query, and Tesla updates its FW over the air, so new versions show up often.
++  # The platform letter in the version is stable and enough to tell the platforms apart.
++  # Unsupported firmware is still caught by the CAN fingerprint checks in the interface.
++  eps_addrs = {(addr, sub_addr) for ecus in offline_fw_versions.values() for ecu, addr, sub_addr in ecus if ecu == Ecu.eps}
++
++  candidates = set()
++  for addr in eps_addrs:
++    for fw in live_fw_versions.get(addr, set()):
++      match = FW_PATTERN.fullmatch(fw)
++      if match is None:
++        return set()
++      candidates.add(PLATFORM_CODES[match["platform"]])
++
++  # all responses must agree on a platform we have in the database
++  if len(candidates) != 1 or not candidates <= set(offline_fw_versions):
++    return set()
++  return {str(c) for c in candidates}
++
++
+ FW_QUERY_CONFIG = FwQueryConfig(
+-  fw_version_regex=br".+,[EYX]\d?[A-Z]*\d{3}\.\d+(?:\.\d+)?",
++  fw_version_regex=FW_PATTERN.pattern,
+   requests=[
+     Request(
+       [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.SUPPLIER_SOFTWARE_VERSION_REQUEST],
+       [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.SUPPLIER_SOFTWARE_VERSION_RESPONSE],
+       bus=0,
+     )
+-  ]
++  ],
++  match_fw_to_car_fuzzy=match_fw_to_car_fuzzy,
+ )
+ 
+ 
